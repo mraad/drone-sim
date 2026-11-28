@@ -191,3 +191,17 @@ notre_dame.sh, chbaniyeh.sh  # one-line wrappers around scene.sh
 serve.sh            # background start/stop/status/restart for the server
 tests/              # unit + integration harness
 ```
+
+## License
+
+The code is under the [MIT License](LICENSE).
+
+Bundled and downloaded assets keep their own licenses:
+
+- `static/models/notre_dame.stl`: "Notre Dame de Paris" by GazdaTony, based on Chigirinsky's model,
+  [Thingiverse 3570750](https://www.thingiverse.com/thing:3570750),
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Credit the authors when you redistribute it.
+- three.js loads from the jsDelivr CDN at run time (MIT).
+- Scene rasters in `data/` are not in the repository. Each source has its own terms; see
+  [NOTRE_DAME.md](NOTRE_DAME.md) and [CHBANIYEH.md](CHBANIYEH.md).
+
