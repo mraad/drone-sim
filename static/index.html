@@ -1,0 +1,1386 @@
+<!DOCTYPE html>
+<!--
+  ═══════════════════════════════════════════════════════════════════════════
+  DRONE SIM — self-contained three.js drone flight simulator
+  ═══════════════════════════════════════════════════════════════════════════
+
+  Single-file frontend. No build step, no dependencies beyond the three.js CDN
+  module resolved through the import map below. Only asset: the optional
+  /models/notre_dame.stl landmark (section 14).
+
+  ARCHITECTURE (sections in <script type="module"> below):
+    1  CONFIG        — every tunable constant, frozen
+    2  ERRORS        — fatal-error overlay + WebGL2 capability check
+    3  TEXTURES      — procedural canvas textures (asphalt, facades, grass…)
+    4  WORLD         — ground, road grid, merged building geometry
+    5  LIGHTING      — Sky addon, sun-matched directional light, fog
+    6  DRONE         — procedural quadcopter model
+    7  PHYSICS       — custom control smoothing + kinematics (no libraries)
+    8  INPUT         — keyboard state (WASD + arrows)
+    9  EXECUTOR      — autopilot maneuvers driven by WebSocket commands
+    10 CAMERAS       — chase / first-person / overhead, V to cycle
+    11 HUD           — DOM overlay, 10 Hz refresh
+    12 WEBSOCKET     — backend link: telemetry out, commands in, acks back
+    13 TERRAIN       — optional GeoTIFF heightfield from /api/terrain
+    14 LANDMARKS     — geolocated STL models, loaded only inside the raster
+    15 OBJECTS       — placed models (box / glTF) + off-screen frame capture
+    16 MAIN LOOP     — input → autopilot → physics → visuals → render
+
+  KEYS (RC mode-2 style, matching WebBaseDroneSimulation):
+    W/S  throttle up / down        ↑/↓  pitch forward / back
+    A/D  yaw left / right          ←/→  roll (strafe) left / right
+    Shift boost · V cycle camera · R reset
+
+  BACKEND PROTOCOL (JSON over ws://host/ws):
+    → {type:"hello", role:"drone", version:1}
+    → {type:"telemetry", t, pos, vel, yaw, heading_deg, speed_ms, vspeed_ms,
+       altitude_agl, geo|null, active_cmd, camera}          (10 Hz)
+    → {type:"ack", id, status:"accepted|completed|aborted|failed", detail, …result}
+    ← {type:"command", id, action:"move|altitude|turn|goto|fly_path|stop|reset|
+                                   capture|place_object|remove_object", params}
+       (fly_path params: {waypoints, speed_ms, smooth} — smooth=true → Catmull-Rom)
+       (capture / place_object / remove_object do not interrupt a maneuver; their
+        "completed" ack carries the result: image + frame metadata, or the object)
+
+  The sim is fully flyable offline (keyboard only) when the backend is down.
+  ═══════════════════════════════════════════════════════════════════════════
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drone Sim</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0e12; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; top: 12px; left: 12px; z-index: 10;
+    font: 13px/1.5 "SF Mono", Menlo, Consolas, monospace;
+    color: #d7e3ea; background: rgba(10, 16, 22, 0.66);
+    border: 1px solid rgba(120, 200, 255, 0.25); border-radius: 8px;
+    padding: 10px 14px; min-width: 230px; user-select: none;
+    backdrop-filter: blur(4px);
+  }
+  #hud .row { display: flex; justify-content: space-between; gap: 16px; }
+  #hud .lbl { color: #7fa6b8; }
+  #hud .val { font-weight: 600; }
+  #dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+         background: #e04b3a; margin-right: 6px; vertical-align: baseline; }
+  #dot.on { background: #4be08a; }
+  #legend {
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    z-index: 10; font: 12px/1.4 "SF Mono", Menlo, Consolas, monospace;
+    color: #9db4c0; background: rgba(10, 16, 22, 0.6);
+    border: 1px solid rgba(120, 200, 255, 0.18); border-radius: 8px;
+    padding: 6px 14px; white-space: nowrap; user-select: none;
+  }
+  #err {
+    position: fixed; inset: 0; z-index: 100; display: none;
+    align-items: center; justify-content: center; background: rgba(8, 10, 14, 0.92);
+    color: #ffb0a6; font: 15px/1.6 "SF Mono", Menlo, Consolas, monospace;
+    padding: 40px; text-align: center; white-space: pre-wrap;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.185.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.185.1/examples/jsm/"
+  }
+}
+</script>
+<script>
+  /* CDN watchdog: if the module below never signals ready, surface a hint
+     instead of a silent black page (e.g. offline, CDN blocked). */
+  window.__droneReady = false;
+  setTimeout(function () {
+    if (!window.__droneReady) {
+      var el = document.getElementById("err");
+      el.style.display = "flex";
+      el.textContent = "Failed to start.\n\nMost likely the three.js CDN module " +
+        "could not be loaded.\nCheck your network connection and reload.";
+    }
+  }, 15000);
+</script>
+</head>
+<body>
+<div id="hud">
+  <div class="row"><span class="lbl"><span id="dot"></span>LINK</span><span class="val" id="h-link">OFFLINE</span></div>
+  <div class="row"><span class="lbl">SPD</span><span class="val" id="h-spd">0.0 m/s</span></div>
+  <div class="row"><span class="lbl">ALT</span><span class="val" id="h-alt">0.0 m</span></div>
+  <div class="row"><span class="lbl">VSI</span><span class="val" id="h-vsi">0.0 m/s</span></div>
+  <div class="row"><span class="lbl">HDG</span><span class="val" id="h-hdg">000° N</span></div>
+  <div class="row"><span class="lbl">POS</span><span class="val" id="h-pos">0, 0</span></div>
+  <div class="row" id="h-geo-row" style="display:none"><span class="lbl">GEO</span><span class="val" id="h-geo">—</span></div>
+  <div class="row"><span class="lbl">CAM</span><span class="val" id="h-cam">CHASE</span></div>
+  <div class="row"><span class="lbl">CMD</span><span class="val" id="h-cmd">—</span></div>
+  <div class="row"><span class="lbl">FPS</span><span class="val" id="h-fps">—</span></div>
+</div>
+<div id="legend">W/S throttle &nbsp; A/D yaw &nbsp; ↑/↓ pitch &nbsp; ←/→ strafe &nbsp; Shift boost &nbsp; V camera &nbsp; R reset</div>
+<div id="err"></div>
+
+<script type="module">
+import * as THREE from "three";
+import { Sky } from "three/addons/objects/Sky.js";
+import { STLLoader } from "three/addons/loaders/STLLoader.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+
+/* ════════════════════════ 1. CONFIG ════════════════════════ */
+
+const A_FWD = 22, DRAG_H = 0.8;                  // named so MAX_SPEED derives, not drifts
+const CONFIG = Object.freeze({
+  // physics
+  A_FWD, A_STRAFE: 8, A_LIFT: 6,                // accelerations, m/s²
+  BOOST: 5,                                      // Shift multiplier on every axis (fwd/strafe/lift/yaw)
+  DRAG_H, DRAG_V: 1.5,                           // exp drag coefficients, 1/s
+  YAW_MAX: 1.6,                                  // max yaw rate, rad/s
+  TAU_CTRL: 0.15, TAU_LIFT: 0.08,                // control smoothing time constants, s
+  TILT: 0.35,                                    // max visual pitch/roll, rad
+  MAX_SPEED: A_FWD / DRAG_H,                     // terminal velocity, used by autopilot
+  MAX_ALT: 500,                                  // altitude ceiling, m
+  GROUND_CLEAR: 0.3,                             // min height above ground, m
+  DT_MAX: 0.05,                                  // clamp dt (tab-switch spikes)
+  // world
+  WORLD_HALF: 950,                               // flight bounds, m
+  CELL: 68, ROAD_W: 8, GRID_N: 7,                // city: block+road cell, road width, ±roads
+  SPAWN: { x: 0, y: 12, z: 0 },
+  SEED: 1337,
+  // autopilot arrival thresholds
+  ARRIVE_H: 1.5, ARRIVE_V: 1.0, STALL_S: 10,
+  // goto approach controller (PD): desired closing speed = dist × APPROACH
+  // (capped at MAX_SPEED), then thrust ∝ (desired − actual) so it reverse-
+  // brakes on overshoot. APPROACH kept below drag stopping distance.
+  GOTO_APPROACH: 0.5, GOTO_SPEED_GAIN: 0.3,
+  // telemetry
+  TELEMETRY_MS: 100, HUD_MS: 100,
+});
+
+/* ════════════════════════ 2. ERRORS ════════════════════════ */
+
+const errEl = document.getElementById("err");
+function fatal(msg) {
+  errEl.textContent = msg;
+  errEl.style.display = "flex";
+}
+window.addEventListener("error", (e) => {
+  if (!window.__droneReady) fatal("Startup error:\n\n" + (e.message || e.type));
+});
+window.addEventListener("unhandledrejection", (e) => {
+  if (!window.__droneReady) fatal("Startup error:\n\n" + (e.reason?.message || e.reason));
+});
+
+if (!document.createElement("canvas").getContext("webgl2")) {
+  fatal("WebGL2 is not available in this browser.\nThe simulator cannot run.");
+  throw new Error("no webgl2");
+}
+
+/* ════════════════════════ 3. TEXTURES ══════════════════════ */
+
+// Deterministic PRNG (three.js ships Mulberry32) so the city is identical on every load.
+THREE.MathUtils.seededRandom(CONFIG.SEED);
+const rand = () => THREE.MathUtils.seededRandom();
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+const MAX_ANISO = renderer.capabilities.getMaxAnisotropy();
+
+/** Canvas → repeating sRGB texture. drawFn(ctx, size) paints one tile. */
+function makeTexture(size, drawFn) {
+  const c = document.createElement("canvas");
+  c.width = c.height = size;
+  drawFn(c.getContext("2d"), size);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = MAX_ANISO;
+  return tex;
+}
+
+function speckle(ctx, size, n, alpha, light) {
+  for (let i = 0; i < n; i++) {
+    const v = Math.floor(rand() * 60) + (light ? 160 : 20);
+    ctx.fillStyle = `rgba(${v},${v},${v},${alpha})`;
+    ctx.fillRect(rand() * size, rand() * size, 1 + rand() * 2, 1 + rand() * 2);
+  }
+}
+
+const TEX = {
+  // one tile = 8 m of road length; dashed amber centerline runs along v
+  asphalt: makeTexture(256, (ctx, s) => {
+    ctx.fillStyle = "#2c2c30"; ctx.fillRect(0, 0, s, s);
+    speckle(ctx, s, 900, 0.10, false);
+    speckle(ctx, s, 250, 0.05, true);
+    ctx.fillStyle = "#c9a23a";
+    ctx.fillRect(s / 2 - 3, s * 0.08, 6, s * 0.5);          // dash
+    ctx.fillStyle = "#b9bdc2";
+    ctx.fillRect(6, 0, 3, s); ctx.fillRect(s - 9, 0, 3, s); // edge lines
+  }),
+  // pavement slabs, one tile = 4 m
+  sidewalk: makeTexture(256, (ctx, s) => {
+    ctx.fillStyle = "#909298"; ctx.fillRect(0, 0, s, s);
+    speckle(ctx, s, 500, 0.08, true);
+    ctx.strokeStyle = "rgba(40,42,48,0.55)"; ctx.lineWidth = 3;
+    for (let i = 0; i <= 2; i++) {
+      ctx.beginPath(); ctx.moveTo(0, (i * s) / 2); ctx.lineTo(s, (i * s) / 2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo((i * s) / 2, 0); ctx.lineTo((i * s) / 2, s); ctx.stroke();
+    }
+  }),
+  // one tile = 8 m of grass
+  grass: makeTexture(256, (ctx, s) => {
+    ctx.fillStyle = "#49703c"; ctx.fillRect(0, 0, s, s);
+    for (let i = 0; i < 1400; i++) {
+      const g = 90 + Math.floor(rand() * 60);
+      ctx.fillStyle = `rgba(${g - 50},${g},${g - 60},0.35)`;
+      ctx.fillRect(rand() * s, rand() * s, 2, 2 + rand() * 3);
+    }
+  }),
+  // rooftop: parapet border + AC units, one tile = one roof
+  roof: makeTexture(256, (ctx, s) => {
+    ctx.fillStyle = "#55565c"; ctx.fillRect(0, 0, s, s);
+    speckle(ctx, s, 400, 0.10, false);
+    ctx.strokeStyle = "#3c3d42"; ctx.lineWidth = 10;
+    ctx.strokeRect(5, 5, s - 10, s - 10);
+    for (let i = 0; i < 4; i++) {
+      const w = 20 + rand() * 26;
+      ctx.fillStyle = "#6e7077";
+      ctx.fillRect(30 + rand() * (s - 90), 30 + rand() * (s - 90), w, w);
+    }
+  }),
+  facades: [],
+};
+
+/* Facade tiles: 2×2 window cells per tile (tile = 6 m × 6 m of wall). */
+const FACADE_STYLES = [
+  { wall: "#8d8577", win: [70, 90, 110] },   // beige concrete, blue glass
+  { wall: "#6e5a4e", win: [60, 70, 85] },    // brick brown
+  { wall: "#9aa1a8", win: [80, 100, 125] },  // light modern
+  { wall: "#5d6670", win: [95, 120, 150] },  // steel blue glass tower
+  { wall: "#7a7f72", win: [55, 75, 90] },    // olive gray
+];
+for (const style of FACADE_STYLES) {
+  TEX.facades.push(makeTexture(256, (ctx, s) => {
+    ctx.fillStyle = style.wall; ctx.fillRect(0, 0, s, s);
+    speckle(ctx, s, 350, 0.07, false);
+    const cell = s / 2;
+    for (let wy = 0; wy < 2; wy++) {
+      for (let wx = 0; wx < 2; wx++) {
+        const [r, g, b] = style.win;
+        const glow = 0.75 + rand() * 0.5;   // per-window brightness variance
+        const x = wx * cell + cell * 0.18, y = wy * cell + cell * 0.16;
+        const w = cell * 0.64, h = cell * 0.58;
+        ctx.fillStyle = "#33353a"; ctx.fillRect(x - 3, y - 3, w + 6, h + 6); // frame
+        const grad = ctx.createLinearGradient(x, y, x + w, y + h);
+        grad.addColorStop(0, `rgb(${r * glow | 0},${g * glow | 0},${b * glow | 0})`);
+        grad.addColorStop(1, `rgb(${r * glow * 0.6 | 0},${g * glow * 0.6 | 0},${b * glow * 0.7 | 0})`);
+        ctx.fillStyle = grad; ctx.fillRect(x, y, w, h);
+        ctx.fillStyle = "rgba(255,255,255,0.18)";                            // sky glint
+        ctx.fillRect(x, y, w, h * 0.18);
+      }
+    }
+  }));
+}
+
+/* ════════════════════════ 4. WORLD ═════════════════════════ */
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0xa8c4de, 0.0018);
+
+/** Scale a geometry's UVs in place (needed before merging into shared material). */
+function scaleUV(geometry, su, sv, vertexStart = 0, vertexEnd = Infinity) {
+  const uv = geometry.attributes.uv;
+  for (let i = vertexStart; i < Math.min(uv.count, vertexEnd); i++) {
+    uv.setXY(i, uv.getX(i) * su, uv.getY(i) * sv);
+  }
+}
+
+const world = new THREE.Group();   // everything replaceable by terrain mode
+scene.add(world);
+
+function buildGround(half, y = 0) {
+  const geo = new THREE.PlaneGeometry(half * 2, half * 2).rotateX(-Math.PI / 2);
+  scaleUV(geo, (half * 2) / 8, (half * 2) / 8);
+  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: TEX.grass, roughness: 1 }));
+  mesh.position.y = y;
+  mesh.receiveShadow = true;
+  world.add(mesh);
+}
+
+function buildCity() {
+  buildGround(CONFIG.WORLD_HALF + 100);
+  const { CELL, ROAD_W, GRID_N } = CONFIG;
+  const span = (2 * GRID_N + 1) * CELL;          // full road length
+  const roadMat = new THREE.MeshStandardMaterial({ map: TEX.asphalt, roughness: 0.95 });
+  const walkMat = new THREE.MeshStandardMaterial({ map: TEX.sidewalk, roughness: 1 });
+  const roofMat = new THREE.MeshStandardMaterial({ map: TEX.roof, roughness: 0.9 });
+
+  // ── roads: one long strip per grid line, merged into a single mesh.
+  // Horizontal strips sit 15 mm higher to avoid z-fighting at intersections.
+  // Layer gaps are cm-scale: mm gaps z-fight at distance with a 24-bit depth
+  // buffer (invisible from flight altitude, so no visual seams).
+  const roadGeos = [];
+  for (let k = -GRID_N; k <= GRID_N; k++) {
+    const gv = new THREE.PlaneGeometry(ROAD_W, span).rotateX(-Math.PI / 2);
+    scaleUV(gv, 1, span / ROAD_W);
+    gv.translate(k * CELL, 0.06, 0);
+    roadGeos.push(gv);
+    const gh = new THREE.PlaneGeometry(ROAD_W, span).rotateX(-Math.PI / 2).rotateY(Math.PI / 2);
+    scaleUV(gh, 1, span / ROAD_W);
+    gh.translate(0, 0.12, k * CELL);
+    roadGeos.push(gh);
+  }
+  const roads = new THREE.Mesh(mergeGeometries(roadGeos, false), roadMat);
+  roads.receiveShadow = true;
+  world.add(roads);
+
+  // ── blocks: sidewalk slab + 1–3 buildings each; ~15 % become parks.
+  const walkGeos = [], roofGeos = [];
+  const wallGeos = TEX.facades.map(() => []);
+  const blockInner = CELL - ROAD_W;
+
+  for (let bx = -GRID_N; bx < GRID_N; bx++) {
+    for (let bz = -GRID_N; bz < GRID_N; bz++) {
+      const cx = (bx + 0.5) * CELL, cz = (bz + 0.5) * CELL;
+      if (rand() < 0.15) continue;               // park: bare grass
+      const slab = new THREE.PlaneGeometry(blockInner, blockInner).rotateX(-Math.PI / 2);
+      scaleUV(slab, blockInner / 4, blockInner / 4);
+      slab.translate(cx, 0.03, cz);
+      walkGeos.push(slab);
+
+      const nBuildings = 1 + Math.floor(rand() * 3);
+      for (let i = 0; i < nBuildings; i++) {
+        const w = 10 + rand() * 16, d = 10 + rand() * 16;
+        const h = 10 + Math.pow(rand(), 1.8) * 70;      // skew toward low-rise
+        const margin = 4;
+        const px = cx + (rand() - 0.5) * (blockInner - w - margin * 2);
+        const pz = cz + (rand() - 0.5) * (blockInner - d - margin * 2);
+        const variant = Math.floor(rand() * TEX.facades.length);
+
+        const box = new THREE.BoxGeometry(w, h, d);
+        // drop top (py: indices 12–17) and bottom (ny: 18–23) faces
+        const idx = box.getIndex().array;
+        box.setIndex([...idx.slice(0, 12), ...idx.slice(24, 36)]);
+        // window cell = 3 m; facade tile holds 2×2 cells → scale span/6
+        scaleUV(box, d / 6, h / 6, 0, 8);    // ±x faces span depth × height
+        scaleUV(box, w / 6, h / 6, 16, 24);  // ±z faces span width × height
+        box.translate(px, h / 2 + 0.04, pz);
+        wallGeos[variant].push(box);
+
+        const roof = new THREE.PlaneGeometry(w, d).rotateX(-Math.PI / 2);
+        roof.translate(px, h + 0.045, pz);
+        roofGeos.push(roof);
+      }
+    }
+  }
+
+  const walks = new THREE.Mesh(mergeGeometries(walkGeos, false), walkMat);
+  walks.receiveShadow = true;
+  world.add(walks);
+  for (let v = 0; v < wallGeos.length; v++) {
+    if (!wallGeos[v].length) continue;
+    const mesh = new THREE.Mesh(
+      mergeGeometries(wallGeos[v], false),
+      new THREE.MeshStandardMaterial({ map: TEX.facades[v], roughness: 0.85 })
+    );
+    mesh.castShadow = mesh.receiveShadow = true;
+    world.add(mesh);
+  }
+  const roofs = new THREE.Mesh(mergeGeometries(roofGeos, false), roofMat);
+  roofs.castShadow = roofs.receiveShadow = true;
+  world.add(roofs);
+}
+
+/* ════════════════════════ 5. LIGHTING ══════════════════════ */
+
+const sky = new Sky();
+sky.scale.setScalar(20000);
+scene.add(sky);
+const sunDir = new THREE.Vector3().setFromSphericalCoords(
+  1, THREE.MathUtils.degToRad(90 - 35), THREE.MathUtils.degToRad(130)  // elevation 35°, azimuth 130°
+);
+sky.material.uniforms.turbidity.value = 6;
+sky.material.uniforms.rayleigh.value = 1.8;
+sky.material.uniforms.mieCoefficient.value = 0.005;
+sky.material.uniforms.mieDirectionalG.value = 0.8;
+sky.material.uniforms.sunPosition.value.copy(sunDir);
+
+const sun = new THREE.DirectionalLight(0xfff2dd, 3.2);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 1; sun.shadow.camera.far = 900;
+sun.shadow.camera.left = sun.shadow.camera.bottom = -180;
+sun.shadow.camera.right = sun.shadow.camera.top = 180;
+sun.shadow.bias = -0.0004;
+// texel size for shadow-frustum snapping, derived so retuning the frustum/map
+// can't silently break the snap
+const SHADOW_TEXEL = (sun.shadow.camera.right - sun.shadow.camera.left) / sun.shadow.mapSize.x;
+scene.add(sun, sun.target);
+scene.add(new THREE.HemisphereLight(0xbfd8ff, 0x5a6248, 1.15));
+
+/* ════════════════════════ 6. DRONE ═════════════════════════ */
+
+const drone = new THREE.Group();                 // world transform (pos + yaw + tilt)
+const bodyMat = new THREE.MeshStandardMaterial({ color: 0x2e3238, roughness: 0.6, metalness: 0.35 });
+const accentMat = new THREE.MeshStandardMaterial({ color: 0xd8452e, roughness: 0.5 });
+const rotorMat = new THREE.MeshStandardMaterial({
+  color: 0xffffff, transparent: true, opacity: 0.5, side: THREE.DoubleSide,
+});
+// rotor outline rings: red = right (+X) side, green = left, slightly emissive
+// so they stay readable in building shade (nav-light style)
+const ringMatRight = new THREE.MeshStandardMaterial({
+  color: 0xe03028, emissive: 0xe03028, emissiveIntensity: 0.45, roughness: 0.4,
+});
+const ringMatLeft = new THREE.MeshStandardMaterial({
+  color: 0x2ecc40, emissive: 0x2ecc40, emissiveIntensity: 0.45, roughness: 0.4,
+});
+
+const body = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.16, 0.62), bodyMat);
+body.castShadow = true;
+drone.add(body);
+const nose = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.1, 0.12), accentMat);
+nose.position.set(0, 0.02, -0.34);               // forward = −Z
+nose.castShadow = true;
+drone.add(nose);
+
+const rotors = [];
+for (const [sx, sz] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.05, 0.07), bodyMat);
+  arm.position.set(sx * 0.28, 0, sz * 0.28);
+  arm.rotation.y = -sx * sz * Math.PI / 4;
+  arm.castShadow = true;
+  drone.add(arm);
+  const rotor = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.015, 20), rotorMat);
+  rotor.position.set(sx * 0.5, 0.05, sz * 0.5);
+  drone.add(rotor);
+  rotors.push(rotor);
+  const ring = new THREE.Mesh(
+    new THREE.TorusGeometry(0.26, 0.018, 8, 32).rotateX(Math.PI / 2),
+    sx > 0 ? ringMatRight : ringMatLeft
+  );
+  rotor.add(ring);
+}
+scene.add(drone);
+
+/* ════════════════════════ 7. PHYSICS ═══════════════════════ */
+
+const spawnPoint = { ...CONFIG.SPAWN };
+let spawnYaw = 0;
+const state = {
+  pos: new THREE.Vector3(spawnPoint.x, spawnPoint.y, spawnPoint.z),
+  vel: new THREE.Vector3(),
+  yaw: 0,                                        // rad, + = counter-clockwise from above
+  ctrl: { fwd: 0, strafe: 0, lift: 0, yawRate: 0 },   // smoothed, [−1, 1]
+  tiltPitch: 0, tiltRoll: 0,                     // visual only
+};
+const wrapPi = (a) => THREE.MathUtils.euclideanModulo(a + Math.PI, 2 * Math.PI) - Math.PI;
+/** Heading in degrees, 0 = north (−Z), clockwise positive. */
+const headingDeg = () => THREE.MathUtils.euclideanModulo(THREE.MathUtils.radToDeg(-state.yaw), 360);
+
+// scratch objects — stepPhysics runs 60×/s, no per-frame allocations
+const _yawQuat = new THREE.Quaternion();
+const _v = new THREE.Vector3();
+const _yUp = new THREE.Vector3(0, 1, 0);
+const _euler = new THREE.Euler(0, 0, 0, "YXZ");
+
+/** One physics step: smooth controls toward targets, integrate motion. */
+function stepPhysics(dt, target, boost) {
+  const c = state.ctrl;
+  const aC = 1 - Math.exp(-dt / CONFIG.TAU_CTRL);
+  const aL = 1 - Math.exp(-dt / CONFIG.TAU_LIFT);
+  c.fwd += (target.fwd - c.fwd) * aC;
+  c.strafe += (target.strafe - c.strafe) * aC;
+  c.yawRate += (target.yawRate - c.yawRate) * aC;
+  c.lift += (target.lift - c.lift) * aL;
+
+  const b = boost ? CONFIG.BOOST : 1;               // Shift boosts every axis
+
+  state.yaw = wrapPi(state.yaw - c.yawRate * CONFIG.YAW_MAX * b * dt);
+  _yawQuat.setFromAxisAngle(_yUp, state.yaw);
+
+  // body-frame acceleration (forward = −Z, right = +X at yaw 0)
+  const acc = _v.set(
+    c.strafe * CONFIG.A_STRAFE * b,
+    c.lift * CONFIG.A_LIFT * b,
+    -c.fwd * CONFIG.A_FWD * b
+  ).applyQuaternion(_yawQuat);
+  state.vel.addScaledVector(acc, dt);
+
+  // per-axis exponential drag
+  const dh = Math.exp(-dt * CONFIG.DRAG_H), dv = Math.exp(-dt * CONFIG.DRAG_V);
+  state.vel.x *= dh; state.vel.z *= dh; state.vel.y *= dv;
+
+  state.pos.addScaledVector(state.vel, dt);
+
+  // ground + world bounds
+  const floor = groundHeight(state.pos.x, state.pos.z) + CONFIG.GROUND_CLEAR;
+  if (state.pos.y < floor) { state.pos.y = floor; if (state.vel.y < 0) state.vel.y = 0; }
+  const B = flightBound();
+  state.pos.x = THREE.MathUtils.clamp(state.pos.x, -B.x, B.x);
+  state.pos.z = THREE.MathUtils.clamp(state.pos.z, -B.z, B.z);
+  state.pos.y = Math.min(state.pos.y, CONFIG.MAX_ALT);
+
+  // visual tilt (does not affect motion)
+  state.tiltPitch += (-c.fwd * CONFIG.TILT - state.tiltPitch) * aC;
+  state.tiltRoll += (-c.strafe * CONFIG.TILT - state.tiltRoll) * aC;
+  drone.position.copy(state.pos);
+  _euler.set(state.tiltPitch, state.yaw, state.tiltRoll);
+  drone.quaternion.setFromEuler(_euler);
+
+  const spin = (8 + 40 * Math.min(1, Math.abs(c.lift) + 0.35)) * dt;
+  for (let i = 0; i < 4; i++) rotors[i].rotation.y += (i % 2 ? spin : -spin);
+}
+
+function resetDrone() {
+  state.pos.set(spawnPoint.x, groundHeight(spawnPoint.x, spawnPoint.z) + spawnPoint.y, spawnPoint.z);
+  state.vel.set(0, 0, 0);
+  state.yaw = spawnYaw;
+  Object.assign(state.ctrl, { fwd: 0, strafe: 0, lift: 0, yawRate: 0 });
+}
+
+/* ════════════════════════ 8. INPUT ═════════════════════════ */
+
+const keys = new Set();
+const _keyboardTarget = { fwd: 0, strafe: 0, lift: 0, yawRate: 0 };
+// single source for flight keys: drives targets AND pilot-override detection
+const KEYMAP = {
+  KeyW: { lift: 1 }, KeyS: { lift: -1 },
+  KeyA: { yawRate: -1 }, KeyD: { yawRate: 1 },
+  ArrowUp: { fwd: 1 }, ArrowDown: { fwd: -1 },
+  ArrowLeft: { strafe: -1 }, ArrowRight: { strafe: 1 },
+};
+addEventListener("keydown", (e) => {
+  if (e.code.startsWith("Arrow") || e.code === "Space") e.preventDefault();
+  keys.add(e.code);
+  if (e.code === "KeyV") cycleCamera();
+  if (e.code === "KeyR") { executor.abort("pilot reset"); resetDrone(); }
+});
+addEventListener("keyup", (e) => keys.delete(e.code));
+addEventListener("blur", () => keys.clear());
+document.addEventListener("visibilitychange", () => { if (document.hidden) keys.clear(); });
+
+/** Keyboard → target control frame (RC mode-2: WASD = throttle/yaw, arrows = pitch/roll). */
+function keyboardTargets() {
+  const t = _keyboardTarget;
+  t.fwd = t.strafe = t.lift = t.yawRate = 0;
+  for (const k of keys) {
+    const m = KEYMAP[k];
+    if (m) for (const axis in m) t[axis] += m[axis];
+  }
+  return t;
+}
+function anyFlightKey() {
+  for (const k of keys) if (k in KEYMAP) return true;
+  return false;
+}
+
+/* ════════════════════════ 9. EXECUTOR ══════════════════════ */
+/* Autopilot: WebSocket commands become maneuvers that emit the same target
+   control frames as the keyboard, through the identical physics pipeline.
+   One maneuver at a time; the human pilot always wins (abort on key press). */
+
+/** One frame of velocity-aware PD approach toward (tx,tz,targetAlt), cruising up
+    to `cruise` m/s. Yaws to face the target then drives forward; the (desired −
+    closing) speed error reverse-brakes on overshoot. Returns the control frame
+    plus dist/dAlt/speed so callers (goto, path) can run their own arrival tests. */
+const _approachTarget = {
+  fwd: 0, strafe: 0, lift: 0, yawRate: 0, dist: 0, dAlt: 0, speed: 0,
+};
+function approachControl(tx, tz, targetAlt, cruise, allowReverse = true) {
+  const dx = tx - state.pos.x, dz = tz - state.pos.z;
+  const dist = Math.hypot(dx, dz);
+  const dAlt = targetAlt - state.pos.y;
+  const speed = Math.hypot(state.vel.x, state.vel.z);
+  const dirx = dx / (dist || 1), dirz = dz / (dist || 1);
+  const closingSpeed = state.vel.x * dirx + state.vel.z * dirz;
+  const desiredSpeed = Math.min(dist * CONFIG.GOTO_APPROACH, cruise);
+  const desiredYaw = Math.atan2(-dx, -dz);
+  const yawErr = wrapPi(desiredYaw - state.yaw);
+  // path/spline pass allowReverse=false: no braking thrust, so c.fwd stays ≥0 and
+  // the drone holds a forward pitch (tilt = −c.fwd·TILT) instead of bobbing back
+  const fwd = Math.abs(yawErr) < 0.6
+    ? THREE.MathUtils.clamp((desiredSpeed - closingSpeed) * CONFIG.GOTO_SPEED_GAIN, allowReverse ? -1 : 0, 1) * Math.cos(yawErr)
+    : 0;
+  const c = _approachTarget;                    // shared: only one maneuver runs per frame
+  c.fwd = fwd;
+  c.strafe = 0;
+  c.lift = THREE.MathUtils.clamp(dAlt * 0.5, -1, 1);
+  c.yawRate = dist > 1 ? THREE.MathUtils.clamp(-yawErr * 2, -1, 1) : 0;
+  c.dist = dist;
+  c.dAlt = dAlt;
+  c.speed = speed;
+  return c;
+}
+
+class CommandExecutor {
+  constructor() { this.active = null; }
+
+  /** Entry point for a {type:"command"} envelope. Always acks. */
+  start(cmd) {
+    const { id, action, params = {} } = cmd;
+    try {
+      const maneuver = this.build(action, params);
+      // passive commands (capture, objects) leave the active maneuver flying
+      if (this.active && !maneuver.passive) this.abort("superseded by new command");
+      sendAck(id, "accepted");
+      if (maneuver.instant) {
+        const out = maneuver.run();
+        if (out instanceof Promise) {
+          out.then((r) => sendAck(id, "completed", "", r),
+                   (err) => sendAck(id, "failed", String(err.message || err)));
+        } else {
+          sendAck(id, "completed", "", out);
+        }
+      } else {
+        this.active = { id, action, update: maneuver.update };
+      }
+    } catch (err) {
+      sendAck(id, "failed", String(err.message || err));
+    }
+  }
+
+  build(action, p) {
+    switch (action) {
+      case "move": return this.buildMove(p);
+      case "altitude": return this.buildAltitude(p);
+      case "turn": return this.buildTurn(p);
+      case "goto": return this.buildGoto(p);
+      case "fly_path": return this.buildPath(p);
+      case "stop": return { instant: true, run: () => {} };
+      case "reset": return { instant: true, run: resetDrone };
+      case "capture": return { instant: true, passive: true, run: () => captureFrame(p) };
+      case "place_object": return {
+        instant: true, passive: true,
+        run: () => placeObject({ ...p, ...this.toLocal(p, "place_object", "object") }),
+      };
+      case "remove_object": return { instant: true, passive: true, run: () => removeObject(p) };
+      default: throw new Error(`unknown action "${action}"`);
+    }
+  }
+
+  buildMove({ direction, distance_m = 10, speed_ms = 5 }) {
+    const sign = { forward: [1, 0], backward: [-1, 0], left: [0, -1], right: [0, 1] }[direction];
+    if (!sign) throw new Error(`bad direction "${direction}"`);
+    if (!(distance_m > 0)) throw new Error("distance_m must be > 0");
+    const start = state.pos.clone();
+    const maxCtrl = THREE.MathUtils.clamp(speed_ms / CONFIG.MAX_SPEED, 0.15, 1);
+    return {
+      update: () => {
+        const traveled = Math.hypot(state.pos.x - start.x, state.pos.z - start.z);
+        const remaining = distance_m - traveled;
+        if (remaining <= 0) return { done: "completed" };
+        const ctrl = Math.min(maxCtrl, remaining / 10 + 0.08);   // brake near target
+        return { fwd: sign[0] * ctrl, strafe: sign[1] * ctrl, lift: 0, yawRate: 0 };
+      },
+    };
+  }
+
+  buildAltitude({ delta_m }) {
+    if (!delta_m) throw new Error("delta_m must be non-zero");
+    const targetY = state.pos.y + delta_m;
+    if (targetY < 0 || targetY > CONFIG.MAX_ALT) {
+      throw new Error(`target altitude out of range 0–${CONFIG.MAX_ALT} m`);
+    }
+    return {
+      update: () => {
+        const err = targetY - state.pos.y;
+        if (Math.abs(err) < 0.5 && Math.abs(state.vel.y) < 0.5) return { done: "completed" };
+        return { fwd: 0, strafe: 0, lift: THREE.MathUtils.clamp(err * 0.5, -1, 1), yawRate: 0 };
+      },
+    };
+  }
+
+  buildTurn({ yaw_deg }) {
+    if (typeof yaw_deg !== "number") throw new Error("yaw_deg must be a number");
+    const targetYaw = wrapPi(state.yaw - THREE.MathUtils.degToRad(yaw_deg)); // + = clockwise
+    return {
+      update: () => {
+        const err = wrapPi(targetYaw - state.yaw);
+        if (Math.abs(err) < THREE.MathUtils.degToRad(1)) return { done: "completed" };
+        return { fwd: 0, strafe: 0, lift: 0, yawRate: THREE.MathUtils.clamp(-err * 2, -1, 1) };
+      },
+    };
+  }
+
+  /** {x,z} or {lat,lon} → in-bounds scene {x,z}. `action`/`noun` word the errors. */
+  toLocal(p, action, noun) {
+    let x = p.x, z = p.z;
+    if (p.lat != null && p.lon != null) {
+      if (!geoOrigin) throw new Error(`${action} lat/lon requires terrain (no geo origin loaded)`);
+      ({ x, z } = geoToLocal(p.lat, p.lon));
+    }
+    if (typeof x !== "number" || typeof z !== "number") throw new Error(`${noun} needs (x,z) or (lat,lon)`);
+    const B = flightBound();
+    if (Math.abs(x) > B.x || Math.abs(z) > B.z) throw new Error(`${noun} outside world bounds`);
+    return { x, z };
+  }
+
+  buildGoto({ alt, ...p }) {
+    const { x: tx, z: tz } = this.toLocal(p, "goto", "target");
+    const targetAlt = alt ?? state.pos.y;
+    let bestDist = Infinity, bestAt = now();
+    return {
+      update: () => {
+        const c = approachControl(tx, tz, targetAlt, CONFIG.MAX_SPEED);
+        if (c.dist < CONFIG.ARRIVE_H && Math.abs(c.dAlt) < CONFIG.ARRIVE_V && c.speed < 1) {
+          return { done: "completed" };
+        }
+        const distance = Math.hypot(c.dist, c.dAlt);
+        if (distance < bestDist - 0.5) { bestDist = distance; bestAt = now(); }
+        else if (now() - bestAt > CONFIG.STALL_S) return { done: "failed", detail: "no progress toward target" };
+        return c;
+      },
+    };
+  }
+
+  /** Fly through a list of 3D waypoints — straight segments (smooth=false) or a
+      Catmull-Rom spline (smooth=true). Each waypoint is {x,z,alt} or {lat,lon,alt}
+      (absolute scene-Y; alt carries forward when omitted). Reuses approachControl
+      and goto's arrival/stall gates by chasing a moving carrot along the route. */
+  buildPath({ waypoints, speed_ms = 5, smooth = false }) {
+    if (!Array.isArray(waypoints) || waypoints.length < 2)
+      throw new Error("fly_path needs at least 2 waypoints");
+    const pts = [state.pos.clone()];                  // start at the drone
+    let prevY = state.pos.y;
+    for (const w of waypoints) {
+      const { x: wx, z: wz } = this.toLocal(w, "fly_path", "waypoint");
+      const wy = w.alt ?? prevY;
+      prevY = wy;
+      pts.push(new THREE.Vector3(wx, wy, wz));
+    }
+    const cruise = THREE.MathUtils.clamp(speed_ms, 0.5, CONFIG.MAX_SPEED);
+    const last = pts[pts.length - 1];
+    const curve = smooth ? new THREE.CatmullRomCurve3(pts, false, "centripetal") : null;
+    const total = smooth ? curve.getLength() : 0;
+    if (smooth && total <= 0) throw new Error("fly_path needs non-zero path length");
+    // look-ahead ≈ cruise/APPROACH so the carrot sits far enough to demand full
+    // cruise speed (desiredSpeed = dist·APPROACH), giving steady continuous motion
+    const LOOK = THREE.MathUtils.clamp(cruise / CONFIG.GOTO_APPROACH, 15, 60);
+    let u = 0;                                          // spline: arc-length fraction
+    let wi = 1;                                         // linear: current target index
+    let bestDist = Infinity, bestAt = now(), lastProg = -1;
+    const pathProbe = smooth ? new THREE.Vector3() : null;
+    const pathCarrot = smooth ? new THREE.Vector3() : null;
+
+    return {
+      update: () => {
+        let cx, cy, cz;
+        if (smooth) {
+          // pure pursuit: creep the carrot forward in 1 m steps until it sits
+          // LOOK metres ahead — a continuously gliding target, no lunge-and-coast
+          let guard = 0;
+          while (u < 1 && guard++ < 400) {
+            const p = curve.getPointAt(u, pathProbe);
+            if (Math.hypot(p.x - state.pos.x, p.z - state.pos.z) >= LOOK) break;
+            u = Math.min(1, u + 1 / total);
+          }
+          const carrot = curve.getPointAt(u, pathCarrot);
+          cx = carrot.x; cy = carrot.y; cz = carrot.z;
+        } else {
+          if (wi < pts.length - 1) {
+            const w = pts[wi];
+            if (Math.hypot(w.x - state.pos.x, w.z - state.pos.z) < CONFIG.ARRIVE_H * 2) wi++;
+          }
+          const w = pts[wi];
+          cx = w.x; cy = w.y; cz = w.z;
+        }
+        const c = approachControl(cx, cz, cy, cruise, false);  // no reverse → forward pitch held
+
+        const dFinal = Math.hypot(last.x - state.pos.x, last.z - state.pos.z);
+        const atEnd = smooth ? u >= 1 : wi >= pts.length - 1;
+        if (atEnd && dFinal < CONFIG.ARRIVE_H && Math.abs(last.y - state.pos.y) < CONFIG.ARRIVE_V && c.speed < 1)
+          return { done: "completed" };
+
+        // Reset against each new target; progress can lead away from the finish.
+        const prog = smooth ? u : wi;
+        const distance = Math.hypot(c.dist, c.dAlt);
+        if (prog > lastProg + 1e-3 || distance < bestDist - 0.5) {
+          lastProg = prog;
+          bestDist = distance;
+          bestAt = now();
+        } else if (now() - bestAt > CONFIG.STALL_S) {
+          return { done: "failed", detail: "no progress along path" };
+        }
+        return c;
+      },
+    };
+  }
+
+  /** Per-frame: returns a target control frame, or null when idle. */
+  update() {
+    if (!this.active) return null;
+    let result;
+    try {
+      result = this.active.update();
+    } catch (err) {
+      sendAck(this.active.id, "failed", String(err.message || err));
+      this.active = null;
+      return null;
+    }
+    if (result.done) {
+      sendAck(this.active.id, result.done, result.detail || "");
+      this.active = null;
+      return null;
+    }
+    return result;
+  }
+
+  abort(reason) {
+    if (!this.active) return;
+    sendAck(this.active.id, "aborted", reason);
+    this.active = null;
+  }
+}
+const executor = new CommandExecutor();
+const now = () => performance.now() / 1000;
+
+/* ════════════════════════ 10. CAMERAS ══════════════════════ */
+
+// Near planes are as large as each view allows: depth precision scales with
+// the near plane, and a too-small near is the main z-fighting amplifier.
+const aspect = () => innerWidth / innerHeight;
+const chaseCam = new THREE.PerspectiveCamera(65, aspect(), 0.5, 4000);
+const fpvCam = new THREE.PerspectiveCamera(75, aspect(), 0.15, 4000);
+const overheadCam = new THREE.PerspectiveCamera(60, aspect(), 1, 4000);
+overheadCam.up.set(0, 0, -1);                    // north-up
+fpvCam.position.set(0, 0.05, -0.32);             // nose-mounted, inherits full tilt
+body.add(fpvCam);
+
+const CAMERAS = [
+  { name: "CHASE", cam: chaseCam },
+  { name: "FPV", cam: fpvCam },
+  { name: "OVERHEAD", cam: overheadCam },
+];
+let camIndex = 0;
+function cycleCamera() { camIndex = (camIndex + 1) % CAMERAS.length; }
+
+const CHASE_OFFSET = new THREE.Vector3(0, 4, 10);   // behind and above, body frame
+const _chaseTarget = new THREE.Vector3();
+let shadowX = NaN, shadowZ = NaN;
+
+function updateCameras(dt) {
+  // chase: spring toward a point behind and above the drone (yaw only)
+  _chaseTarget.copy(CHASE_OFFSET).applyQuaternion(_yawQuat).add(state.pos);
+  chaseCam.position.lerp(_chaseTarget, 1 - Math.exp(-dt * 4));
+  chaseCam.lookAt(state.pos.x, state.pos.y + 1, state.pos.z);
+  // overhead: locked above the drone, north-up
+  if (CAMERAS[camIndex].cam === overheadCam) {
+    overheadCam.position.set(state.pos.x, state.pos.y + 120, state.pos.z);
+    overheadCam.lookAt(state.pos.x, state.pos.y, state.pos.z);
+  }
+  // sun shadow frustum follows the drone, snapped to shadow-map texels —
+  // continuous sliding makes shadow edges crawl/flicker while flying
+  const sx = Math.round(state.pos.x / SHADOW_TEXEL) * SHADOW_TEXEL;
+  const sz = Math.round(state.pos.z / SHADOW_TEXEL) * SHADOW_TEXEL;
+  if (sx !== shadowX || sz !== shadowZ) {
+    shadowX = sx; shadowZ = sz;
+    sun.target.position.set(sx, 0, sz);
+    sun.position.copy(sun.target.position).addScaledVector(sunDir, 400);
+  }
+}
+
+addEventListener("resize", () => {
+  renderer.setSize(innerWidth, innerHeight);
+  for (const { cam } of CAMERAS) { cam.aspect = aspect(); cam.updateProjectionMatrix(); }
+});
+
+/* ════════════════════════ 11. HUD ══════════════════════════ */
+
+const $ = (id) => document.getElementById(id);
+const hud = {
+  dot: $("dot"), link: $("h-link"), spd: $("h-spd"), alt: $("h-alt"), vsi: $("h-vsi"),
+  hdg: $("h-hdg"), pos: $("h-pos"), geoRow: $("h-geo-row"), geo: $("h-geo"),
+  cam: $("h-cam"), cmd: $("h-cmd"), fps: $("h-fps"),
+};
+const CARDINALS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+let frames = 0, fpsValue = 0, lastFpsAt = now();
+
+// skip DOM writes when text is unchanged — most HUD fields change rarely
+const setText = (el, str) => { if (el.textContent !== str) el.textContent = str; };
+
+function updateHUD() {
+  const speed = Math.hypot(state.vel.x, state.vel.z);
+  const hdg = headingDeg();
+  setText(hud.spd, `${speed.toFixed(1)} m/s  (${(speed * 3.6).toFixed(0)} km/h)`);
+  setText(hud.alt, `${(state.pos.y - groundHeight(state.pos.x, state.pos.z)).toFixed(1)} m AGL`);
+  setText(hud.vsi, `${state.vel.y >= 0 ? "+" : ""}${state.vel.y.toFixed(1)} m/s`);
+  setText(hud.hdg, `${String(Math.round(hdg)).padStart(3, "0")}° ${CARDINALS[Math.round(hdg / 45) % 8]}`);
+  setText(hud.pos, `${state.pos.x.toFixed(0)}, ${state.pos.z.toFixed(0)}`);
+  if (geoOrigin) {
+    const g = localToGeo(state.pos.x, state.pos.z);
+    setText(hud.geo, `${g.lat.toFixed(5)}, ${g.lon.toFixed(5)}`);
+  }
+  setText(hud.cam, CAMERAS[camIndex].name);
+  setText(hud.cmd, executor.active ? `${executor.active.action} ${executor.active.id.slice(0, 6)}` : "—");
+  setText(hud.fps, String(fpsValue));
+}
+
+/* ════════════════════════ 12. WEBSOCKET ════════════════════ */
+
+let ws = null, wsRetry = 0.5;
+
+function sendWs(payload) {
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+  try { socket.send(JSON.stringify(payload)); return true; } catch { return false; }
+}
+function sendAck(id, status, detail = "", result = undefined) {
+  sendWs({ type: "ack", id, status, detail, pos: posOut(), ...result });
+}
+const r2 = (v) => Math.round(v * 100) / 100;
+const posOut = () => ({ x: r2(state.pos.x), y: r2(state.pos.y), z: r2(state.pos.z) });
+
+function connectWS() {
+  if (!location.host) return;                    // opened via file:// — offline mode
+  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
+  const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+  let socket;
+  try { socket = new WebSocket(url); ws = socket; } catch { return scheduleReconnect(); }
+  socket.onopen = () => {
+    if (ws !== socket) { socket.close(); return; }
+    wsRetry = 0.5;
+    hud.dot.classList.add("on");
+    hud.link.textContent = "CONNECTED";
+    sendWs({ type: "hello", role: "drone", version: 1 });
+  };
+  socket.onmessage = (event) => {
+    if (ws !== socket) return;
+    let msg;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    if (msg.type === "command") executor.start(msg);
+  };
+  socket.onclose = () => {
+    if (ws !== socket) return;
+    ws = null;
+    hud.dot.classList.remove("on");
+    hud.link.textContent = "OFFLINE";
+    executor.abort("backend disconnected");
+    scheduleReconnect();
+  };
+  socket.onerror = () => socket.close();
+}
+function scheduleReconnect() {
+  const delay = wsRetry * (1 + Math.random() * 0.3);
+  wsRetry = Math.min(wsRetry * 2, 8);
+  setTimeout(connectWS, delay * 1000);
+}
+
+setInterval(() => {
+  if (ws?.readyState !== WebSocket.OPEN) return;
+  const g = geoOrigin ? localToGeo(state.pos.x, state.pos.z) : null;
+  sendWs({
+    type: "telemetry",
+    t: r2(now()),
+    pos: posOut(),
+    vel: { x: r2(state.vel.x), y: r2(state.vel.y), z: r2(state.vel.z) },
+    yaw: r2(state.yaw),
+    heading_deg: Math.round(headingDeg()),
+    speed_ms: r2(Math.hypot(state.vel.x, state.vel.z)),
+    vspeed_ms: r2(state.vel.y),
+    altitude_agl: r2(state.pos.y - groundHeight(state.pos.x, state.pos.z)),
+    geo: g ? { lat: Math.round(g.lat * 1e5) / 1e5, lon: Math.round(g.lon * 1e5) / 1e5 } : null,
+    active_cmd: executor.active ? executor.active.id : null,
+    camera: CAMERAS[camIndex].name.toLowerCase(),
+  });
+}, CONFIG.TELEMETRY_MS);
+
+/* ════════════════════════ 13. TERRAIN ══════════════════════ */
+
+let terrain = null;      // {cols, rows, ex, ez, data: Float32Array of scene-y}
+let geoOrigin = null;    // {lat, lon, elev, kx, kz} — kx/kz = meters per degree
+let sceneExtent = null;  // {x, z} meters — playable area when terrain/basemap loaded
+
+// kx/kz come from the same payload that sized the terrain mesh, so goto
+// lat/lon and the HUD readout stay definitionally consistent with the render
+function geoToLocal(lat, lon) {
+  return { x: (lon - geoOrigin.lon) * geoOrigin.kx, z: -(lat - geoOrigin.lat) * geoOrigin.kz };
+}
+function localToGeo(x, z) {
+  return { lat: geoOrigin.lat - z / geoOrigin.kz, lon: geoOrigin.lon + x / geoOrigin.kx };
+}
+
+/** Bilinear heightfield sample; 0 on flat city ground. */
+function groundHeight(x, z) {
+  if (!terrain) return 0;
+  const { cols, rows, ex, ez, data } = terrain;
+  const u = THREE.MathUtils.clamp(((x + ex / 2) / ex) * (cols - 1), 0, cols - 1);
+  const v = THREE.MathUtils.clamp(((z + ez / 2) / ez) * (rows - 1), 0, rows - 1);
+  const i0 = Math.floor(u), j0 = Math.floor(v);
+  const i1 = Math.min(i0 + 1, cols - 1), j1 = Math.min(j0 + 1, rows - 1);
+  const fu = u - i0, fv = v - j0;
+  const h00 = data[j0 * cols + i0], h10 = data[j0 * cols + i1];
+  const h01 = data[j1 * cols + i0], h11 = data[j1 * cols + i1];
+  return (h00 * (1 - fu) + h10 * fu) * (1 - fv) + (h01 * (1 - fu) + h11 * fu) * fv;
+}
+const _flightBound = { x: CONFIG.WORLD_HALF, z: CONFIG.WORLD_HALF };
+function flightBound() {
+  if (sceneExtent) {
+    _flightBound.x = sceneExtent.x / 2 - 5;
+    _flightBound.z = sceneExtent.z / 2 - 5;
+  } else {
+    _flightBound.x = CONFIG.WORLD_HALF;
+    _flightBound.z = CONFIG.WORLD_HALF;
+  }
+  return _flightBound;
+}
+/** Hypsometric tint: green lowlands → brown slopes → white peaks.
+    Returns a shared scratch Color (called once per terrain vertex — read, don't hold). */
+const ELEV_STOPS = [
+  [0.00, new THREE.Color(0x3e6b34)], [0.35, new THREE.Color(0x7a8f4a)],
+  [0.6, new THREE.Color(0x9c7e52)], [0.85, new THREE.Color(0x8a8a8a)],
+  [1.0, new THREE.Color(0xffffff)],
+];
+const _elevColor = new THREE.Color();
+function elevationColor(t) {
+  for (let i = 1; i < ELEV_STOPS.length; i++) {
+    if (t <= ELEV_STOPS[i][0]) {
+      const f = (t - ELEV_STOPS[i - 1][0]) / (ELEV_STOPS[i][0] - ELEV_STOPS[i - 1][0]);
+      return _elevColor.copy(ELEV_STOPS[i - 1][1]).lerp(ELEV_STOPS[i][1], f);
+    }
+  }
+  return _elevColor.copy(ELEV_STOPS[ELEV_STOPS.length - 1][1]);
+}
+
+/** GET a JSON API; null on any failure (404 = not configured, offline, timeout). */
+async function fetchApiJson(url) {
+  if (!location.host) return null;               // opened via file:// → offline
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Image URL → sRGB anisotropic texture. Shared by the terrain drape and the
+    flat-basemap fallback. */
+async function loadBasemapTexture(url) {
+  const tex = await new THREE.TextureLoader().loadAsync(url);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = MAX_ANISO;
+  return tex;
+}
+
+async function loadTerrain(body, basemapMeta) {
+  if (!body) return false;                        // not configured → city mode
+  try {
+    const [rows, cols] = body.grid;
+    const ex = body.extent_m.x, ez = body.extent_m.z;
+    const elev0 = body.origin.elev_m;
+    // ?vscale=N exaggerates relief about the center elevation — gentle terrain
+    // (e.g. ~49 m of relief over 2 km) reads near-flat at true 1:1. Scales the
+    // mesh and groundHeight() together, so physics/AGL stay consistent.
+    const vscale = Number(new URLSearchParams(location.search).get("vscale")) || 1;
+    const data = new Float32Array(rows * cols);
+    for (let i = 0; i < data.length; i++) data[i] = (body.elevation[i] - elev0) * vscale;
+    terrain = { cols, rows, ex, ez, data };
+    setGeoOrigin(body, ex, ez);
+
+    const geo = new THREE.PlaneGeometry(ex, ez, cols - 1, rows - 1).rotateX(-Math.PI / 2);
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) pos.setY(i, data[i]);
+    geo.computeVertexNormals();
+
+    // Drape the basemap photo onto the relief if one is configured (same AOI,
+    // identical bounds → the plane's default UVs register the image directly);
+    // otherwise fall back to elevation-ramp vertex colors.
+    const tex = basemapMeta ? await loadBasemapTexture(basemapMeta.image_url).catch((err) => {
+      console.error("terrain basemap load failed:", err);
+      return null;
+    }) : null;
+    let material;
+    if (tex) {
+      material = new THREE.MeshStandardMaterial({ map: tex, roughness: 1 });
+    } else {
+      const colors = new Float32Array(pos.count * 3);
+      const range = Math.max(1e-6, body.max - body.min);
+      for (let i = 0; i < pos.count; i++) {
+        const c = elevationColor((body.elevation[i] - body.min) / range);
+        colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
+      }
+      geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+      material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1 });
+    }
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.receiveShadow = true;
+    world.add(mesh);
+    return true;
+  } catch (err) {
+    console.error("terrain build failed:", err);
+    terrain = null; geoOrigin = null; sceneExtent = null;
+    return false;
+  }
+}
+
+/** Set geo origin + playable extent + HUD from a payload's bounds/extent
+    (kx/kz = meters per degree; geoOrigin and sceneExtent are always paired). */
+function setGeoOrigin(body, ex, ez) {
+  geoOrigin = {
+    lat: body.origin.lat, lon: body.origin.lon,
+    kx: ex / (body.bounds.east - body.bounds.west),
+    kz: ez / (body.bounds.north - body.bounds.south),
+  };
+  sceneExtent = { x: ex, z: ez };
+  hud.geoRow.style.display = "";
+}
+
+/** Drape a georeferenced aerial/satellite image as a flat ground plane. */
+async function loadBasemap(meta) {
+  if (!meta) return false;                        // not configured
+  try {
+    const ex = meta.extent_m.x, ez = meta.extent_m.z;
+    const tex = await loadBasemapTexture(meta.image_url);
+    // PlaneGeometry top (+v, image row 0) → world −Z after the −90° X-rotation,
+    // and image row 0 is the north edge, so the photo lands north-up with no UV flip
+    const geo = new THREE.PlaneGeometry(ex, ez).rotateX(-Math.PI / 2);
+    const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: tex, roughness: 1 }));
+    mesh.position.y = 0.02;                       // above the grass apron
+    mesh.receiveShadow = true;
+    world.add(mesh);
+    setGeoOrigin(meta, ex, ez);
+    return true;
+  } catch (err) {
+    console.error("basemap build failed:", err);
+    geoOrigin = null; sceneExtent = null;
+    return false;
+  }
+}
+
+/* ════════════════════════ 14. LANDMARKS ════════════════════ */
+
+/** Load a geolocated landmark only when its coordinates fall inside the active
+    raster. The STL is z-up with the west façade at −x; center it, turn its long
+    axis to the real bearing, then seat it on the terrain. Placement is fitted
+    to the OpenStreetMap footprint (way 201611261): center of the nave axis,
+    axis bearing west→east (clockwise from north), and length along that axis. */
+const NOTRE_DAME = Object.freeze({
+  lat: 48.853004, lon: 2.349913, url: "/models/notre_dame.stl",
+  lengthM: 135, bearingDeg: 115,
+});
+async function loadNotreDame() {
+  if (!geoOrigin || !sceneExtent) return false;
+  const p = geoToLocal(NOTRE_DAME.lat, NOTRE_DAME.lon);
+  if (Math.abs(p.x) > sceneExtent.x / 2 || Math.abs(p.z) > sceneExtent.z / 2) return false;
+  try {
+    const geo = await new STLLoader().loadAsync(NOTRE_DAME.url);
+    geo.computeBoundingBox();
+    const box = geo.boundingBox;
+    const center = box.getCenter(new THREE.Vector3());
+    const scale = NOTRE_DAME.lengthM / (box.max.x - box.min.x);
+    geo.translate(-center.x, -center.y, -box.min.z);
+    geo.rotateX(-Math.PI / 2);                    // STL z-up → three.js y-up
+    geo.scale(scale, scale, scale);
+    geo.rotateY(THREE.MathUtils.degToRad(90 - NOTRE_DAME.bearingDeg));  // +x (bearing 90°) → axis bearing
+    geo.computeVertexNormals();
+
+    // The DEM is a surface model (buildings and noise included), so the center
+    // sample can sit metres above the street. Seat on the lowest terrain sample
+    // under the model's base so it never floats.
+    const pos = geo.attributes.position;
+    let baseY = Infinity;
+    for (let i = 0; i < pos.count; i++) {
+      if (pos.getY(i) < 1) baseY = Math.min(baseY, groundHeight(p.x + pos.getX(i), p.z + pos.getZ(i)));
+    }
+    if (!Number.isFinite(baseY)) baseY = groundHeight(p.x, p.z);
+
+    const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+      color: 0xb7aa91, roughness: 0.9, metalness: 0.02, side: THREE.DoubleSide,
+    }));
+    mesh.name = "Notre-Dame de Paris";
+    mesh.position.set(p.x, baseY, p.z);
+    mesh.castShadow = mesh.receiveShadow = true;
+    world.add(mesh);
+
+    // Start 220 m out along the axis from the center (about 150 m in front of
+    // the west façade, over the parvis edge), 45 m AGL, facing the façade so
+    // the 69 m towers fit in the chase view.
+    const b = THREE.MathUtils.degToRad(NOTRE_DAME.bearingDeg);
+    spawnPoint.x = p.x - 220 * Math.sin(b);
+    spawnPoint.y = 45;
+    spawnPoint.z = p.z + 220 * Math.cos(b);
+    spawnYaw = -b;                                // heading = −yaw → faces bearingDeg
+    return true;
+  } catch (err) {
+    console.error("Notre-Dame model load failed:", err);
+    return false;
+  }
+}
+
+/* ════════════════════════ 15. OBJECTS ══════════════════════ */
+
+const placed = new Map();        // id → Object3D
+const placeToken = new Map();    // id → token of the newest place/remove; a stale glTF load must not commit
+const modelCache = new Map();    // url → Promise<Object3D>, cloned per placement
+
+function loadModel(url) {
+  if (!modelCache.has(url)) {
+    const p = new GLTFLoader().loadAsync(url).then((gltf) => gltf.scene);
+    p.catch(() => modelCache.delete(url));       // a failed load may be retried
+    modelCache.set(url, p);
+  }
+  return modelCache.get(url);
+}
+
+/** Detach one placement and free what it owns (box geometry and material; glTF
+    clones share their template's resources, so those are left alone). */
+function dropPlaced(id) {
+  const group = placed.get(id);
+  if (!group) return;
+  scene.remove(group);
+  placed.delete(id);
+  if (group.userData.ownsResources) {
+    group.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); } });
+  }
+}
+
+function removeObject({ id = null } = {}) {
+  const ids = id == null ? [...placed.keys()] : placed.has(id) ? [id] : [];
+  if (id == null) placeToken.clear(); else placeToken.delete(id);   // cancel pending loads
+  for (const k of ids) dropPlaced(k);
+  return { removed: ids.length };
+}
+
+/** Put a model on the ground at scene (x, z). `model` is "box" (a car-sized
+    placeholder), a file under /models/, or a same-origin path to a .glb/.gltf.
+    The model is centred, seated on the terrain, optionally scaled so its longer
+    horizontal side is `length_m`, then turned `heading_deg` clockwise. */
+async function placeObject({ id, model = "box", x, z, heading_deg = 0, length_m = null }) {
+  const token = {};
+  placeToken.set(id, token);
+  let obj;
+  if (model === "box") {
+    const L = length_m ?? 4.5;
+    obj = new THREE.Mesh(
+      new THREE.BoxGeometry(L * 0.4, L * 0.33, L),
+      new THREE.MeshStandardMaterial({ color: 0xc0392b, roughness: 0.5, metalness: 0.3 }),
+    );
+  } else {
+    obj = (await loadModel(model.startsWith("/") ? model : `/models/${model}`)).clone(true);
+    if (placeToken.get(id) !== token) throw new Error(`superseded by a newer command for "${id}"`);
+  }
+  const box = new THREE.Box3().setFromObject(obj);
+  const size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
+  const long = Math.max(size.x, size.z);
+  if (!(long > 0)) throw new Error(`model "${model}" has no geometry`);
+  const scale = model !== "box" && length_m ? length_m / long : 1;
+  obj.position.x -= c.x; obj.position.y -= box.min.y; obj.position.z -= c.z;
+  const group = new THREE.Group();
+  group.add(obj);
+  group.scale.setScalar(scale);
+  group.rotation.y = -THREE.MathUtils.degToRad(heading_deg);
+  group.position.set(x, groundHeight(x, z), z);
+  group.traverse((o) => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+  group.userData.ownsResources = model === "box";
+  dropPlaced(id);                                // same id → replace
+  placed.set(id, group);
+  scene.add(group);
+  return { object: { id, x: r2(x), y: r2(group.position.y), z: r2(z), length_m: r2(long * scale) } };
+}
+
+const captureCam = new THREE.PerspectiveCamera(60, 16 / 9, 0.5, 4000);
+captureCam.up.set(0, 0, -1);                     // north-up, like the overhead view
+const _canvasSize = new THREE.Vector2();
+
+/** Render one frame off the main loop at a fixed pixel size and return it as
+    base64 JPEG with the metadata needed to map pixels to the ground. "nadir"
+    looks straight down from the drone, north-up; the drone itself is hidden. */
+function captureFrame({ camera = "nadir", width = 1280, height = 720, fov_deg = 60, quality = 0.85 }) {
+  const nadir = camera === "nadir";
+  const cam = nadir ? captureCam : { chase: chaseCam, fpv: fpvCam }[camera];
+  if (!cam) throw new Error(`bad camera "${camera}"`);
+  if (nadir) {
+    cam.fov = fov_deg;
+    cam.position.copy(state.pos);
+    cam.lookAt(state.pos.x, state.pos.y - 1, state.pos.z);
+  }
+  const oldAspect = cam.aspect, oldRatio = renderer.getPixelRatio();
+  renderer.getSize(_canvasSize);
+  let image;
+  try {
+    cam.aspect = width / height;
+    cam.updateProjectionMatrix();
+    renderer.setPixelRatio(1);
+    renderer.setSize(width, height, false);
+    drone.visible = camera === "chase";
+    renderer.render(scene, cam);
+    // same task as the render: the drawing buffer is still valid
+    image = renderer.domElement.toDataURL("image/jpeg", quality);
+  } finally {
+    drone.visible = true;
+    cam.aspect = oldAspect;
+    cam.updateProjectionMatrix();
+    renderer.setPixelRatio(oldRatio);
+    renderer.setSize(_canvasSize.x, _canvasSize.y);
+  }
+  const agl = state.pos.y - groundHeight(state.pos.x, state.pos.z);
+  const g = geoOrigin ? localToGeo(state.pos.x, state.pos.z) : null;
+  return {
+    image: image.slice(image.indexOf(",") + 1), format: "jpeg", width, height, camera,
+    fov_deg: cam.fov, heading_deg: r2(headingDeg()), altitude_agl: r2(agl),
+    geo: g ? { lat: +g.lat.toFixed(7), lon: +g.lon.toFixed(7) } : null,
+    // vertical fov spans `height` pixels; valid on flat ground under the drone
+    ground_m_per_px: nadir ? (2 * agl * Math.tan(THREE.MathUtils.degToRad(fov_deg) / 2)) / height : null,
+  };
+}
+
+/* ════════════════════════ 16. MAIN LOOP ════════════════════ */
+
+const clock = new THREE.Clock();
+let lastHudAt = 0;
+
+function animate() {
+  const dt = Math.min(clock.getDelta(), CONFIG.DT_MAX);
+
+  // pilot override: any flight key aborts the active maneuver
+  if (executor.active && anyFlightKey()) executor.abort("pilot override");
+
+  const target = executor.update() || keyboardTargets();
+  stepPhysics(dt, target, keys.has("ShiftLeft") || keys.has("ShiftRight"));
+  updateCameras(dt);
+
+  frames++;
+  const t = now();
+  if (t - lastFpsAt >= 1) { fpsValue = frames; frames = 0; lastFpsAt = t; }
+  if ((t - lastHudAt) * 1000 >= CONFIG.HUD_MS) { updateHUD(); lastHudAt = t; }
+
+  // hide own rotors in FPV — like a real drone feed, and it avoids the
+  // wagon-wheel strobe the close-up spinning discs would otherwise show
+  const activeCam = CAMERAS[camIndex].cam;
+  const showRotors = activeCam !== fpvCam;      // parent hidden → child ring hidden too
+  for (const r of rotors) r.visible = showRotors;
+  renderer.render(scene, activeCam);
+}
+
+(async function init() {
+  connectWS();                                   // independent of terrain — don't block the link
+  // Fetch both scene sources once and in parallel: draped terrain needs both,
+  // while single-source modes no longer wait on two sequential round trips.
+  const [terrainBody, basemapMeta] = await Promise.all([
+    fetchApiJson("/api/terrain"),
+    fetchApiJson("/api/basemap?size=4096"),
+  ]);
+  if (await loadTerrain(terrainBody, basemapMeta)) {
+    // grass apron beyond the raster, seated below the lowest terrain point
+    let minY = Infinity;
+    for (const v of terrain.data) minY = Math.min(minY, v);
+    buildGround(Math.max(terrain.ex, terrain.ez), minY - 2);
+  } else if (await loadBasemap(basemapMeta)) {
+    // grass apron beyond the photo, just below it, fading into fog
+    buildGround(Math.max(sceneExtent.x, sceneExtent.z), -0.1);
+  } else {
+    buildCity();
+  }
+  await loadNotreDame();
+  resetDrone();
+  chaseCam.position.copy(state.pos).add(CHASE_OFFSET);
+  window.__droneReady = true;
+  renderer.setAnimationLoop(animate);
+})().catch((err) => fatal("Initialization failed:\n\n" + (err.message || err)));
+</script>
+</body>
+</html>

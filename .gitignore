@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store
+data/
+serve.pid
+serve.log
+.idea/
+.codex/
+AGENTS.md
+# local MCP client config (machine-specific paths)
+.mcp.json

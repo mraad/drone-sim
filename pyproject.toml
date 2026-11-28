@@ -1,0 +1,29 @@
+[project]
+name = "drone-sim"
+version = "0.1.1"
+description = "Drone flight simulator: three.js frontend, FastAPI + FastMCP backend"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.139",
+    "uvicorn[standard]>=0.51",
+    "fastmcp>=2.10",
+    "rasterio>=1.5",
+    "numpy>=2.5",
+    "pillow>=12",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.28",
+    "websockets>=16",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["."]
+markers = ["integration: tests that start a real uvicorn server"]
+
+[tool.uv]
+package = false
